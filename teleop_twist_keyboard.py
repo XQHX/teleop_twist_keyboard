@@ -31,12 +31,17 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import os
+import select
 import sys
-import threading
+import time
 
 import geometry_msgs.msg
+from mavros_msgs.msg import State
+from mavros_msgs.srv import CommandBool, SetMode
 import rcl_interfaces.msg
 import rclpy
+from rclpy.qos import qos_profile_sensor_data
 
 if sys.platform == 'win32':
     import msvcrt
@@ -44,94 +49,72 @@ else:
     import termios
     import tty
 
-
 msg = """
-This node takes keypresses from the keyboard and publishes them
-as Twist/TwistStamped messages. It works best with a US keyboard layout.
----------------------------
-Moving around:
-   u    i    o
-   j    k    l
-   m    ,    .
-
-For Holonomic mode (strafing), hold down the shift key:
----------------------------
-   U    I    O
-   J    K    L
-   M    <    >
-
-t : up (+z)
-b : down (-z)
-
-anything else : stop
-
-q/z : increase/decrease max speeds by 10%
-w/x : increase/decrease only linear speed by 10%
-e/c : increase/decrease only angular speed by 10%
-
-CTRL-C to quit
+无人机键盘控制
+左手 W/S 升降，A/D 左右转向
+右手 I/K 前后，J/L 左右平移
+1 解锁，2 上锁，3 请求 OFFBOARD
+Q/Z 调线速度，E/C 调转向速度
+Ctrl+C 退出
+停止收到某轴的重复按键后，该轴自动回中
 """
 
 moveBindings = {
     'i': (1, 0, 0, 0),
-    'o': (1, 0, 0, -1),
-    'j': (0, 0, 0, 1),
-    'l': (0, 0, 0, -1),
-    'u': (1, 0, 0, 1),
-    ',': (-1, 0, 0, 0),
-    '.': (-1, 0, 0, 1),
-    'm': (-1, 0, 0, -1),
-    'O': (1, -1, 0, 0),
-    'I': (1, 0, 0, 0),
-    'J': (0, 1, 0, 0),
-    'L': (0, -1, 0, 0),
-    'U': (1, 1, 0, 0),
-    '<': (-1, 0, 0, 0),
-    '>': (-1, -1, 0, 0),
-    'M': (-1, 1, 0, 0),
-    't': (0, 0, 1, 0),
-    'b': (0, 0, -1, 0),
+    'k': (-1, 0, 0, 0),
+    'j': (0, 1, 0, 0),
+    'l': (0, -1, 0, 0),
+    'w': (0, 0, 1, 0),
+    's': (0, 0, -1, 0),
+    'a': (0, 0, 0, 1),
+    'd': (0, 0, 0, -1),
 }
 
 speedBindings = {
-    'q': (1.1, 1.1),
-    'z': (.9, .9),
-    'w': (1.1, 1),
-    'x': (.9, 1),
+    'q': (1.1, 1),
+    'z': (.9, 1),
     'e': (1, 1.1),
     'c': (1, .9),
 }
 
-
-def getKey(settings):
+# 短暂等待并读取一个按键
+def getKey():
     if sys.platform == 'win32':
-        # getwch() returns a string on Windows
+        if not msvcrt.kbhit():
+            time.sleep(0.01)
+            return ''
         key = msvcrt.getwch()
-    else:
-        tty.setraw(sys.stdin.fileno())
-        # sys.stdin.read() returns a string on Linux
-        key = sys.stdin.read(1)
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
-    return key
+        if key in ('\x00', '\xe0'):
+            msvcrt.getwch()
+            return ''
+        return key
 
+    if select.select([sys.stdin], [], [], 0.01)[0]:
+        key = os.read(sys.stdin.fileno(), 1)
+        return key.decode('ascii', errors='ignore') if key else '\x03'
+    return ''
 
+# 保存终端原有设置以便退出时恢复
 def saveTerminalSettings():
     if sys.platform == 'win32':
         return None
     return termios.tcgetattr(sys.stdin)
 
-
+# 恢复终端原有设置
 def restoreTerminalSettings(old_settings):
     if sys.platform == 'win32':
         return
     termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
 
-
+# 格式化线速度和偏航角速度上限
 def vels(speed, turn):
     return 'currently:\tspeed %.2f\tturn %.2f ' % (speed, turn)
 
-
+# 读取键盘输入并发布手控指令
 def main():
+    if not sys.stdin.isatty():
+        print('键盘控制需要交互终端', file=sys.stderr)
+        return 1
     settings = saveTerminalSettings()
 
     rclpy.init()
@@ -155,14 +138,56 @@ def main():
 
     pub = node.create_publisher(TwistMsg, 'cmd_vel', 10)
 
-    spinner = threading.Thread(target=rclpy.spin, args=(node,))
-    spinner.start()
+    arm_client = node.create_client(CommandBool, 'mavros/cmd/arming')
+    mode_client = node.create_client(SetMode, 'mavros/set_mode')
+    control_keys = {
+        '1': (arm_client, CommandBool.Request(value=True), 'success', '解锁'),
+        '2': (arm_client, CommandBool.Request(value=False), 'success', '上锁'),
+        '3': (mode_client, SetMode.Request(custom_mode='OFFBOARD'), 'mode_sent', 'OFFBOARD'),
+    }
 
-    x = 0.0
-    y = 0.0
-    z = 0.0
-    th = 0.0
-    status = 0.0
+    key_timeout = 0.6
+    publish_period = 0.05
+    steps = (publish_period,) * 3 + (2.0 * publish_period,)
+    directions = [0] * 4
+    expires_at = [0.0] * 4
+    velocity = [0.0] * 4
+    flight_state = None
+    last_control_key = {}
+    pending = {}
+
+    # 连接、解锁或飞行模式变化时输出状态
+    def on_state(message):
+        nonlocal flight_state
+        state = (message.connected, message.armed, message.mode)
+        if state != flight_state:
+            flight_state = state
+            node.get_logger().info(f'连接={message.connected} 解锁={message.armed} 模式={message.mode}')
+
+    # 忽略连续重复按键并异步发送飞控请求
+    def send_control(key, now):
+        previous_key = last_control_key.get(key, float('-inf'))
+        last_control_key[key] = now
+        if now - previous_key < key_timeout:
+            return
+
+        client, request, result_field, action = control_keys[key]
+        if client in pending and not pending[client].done():
+            return
+        if not client.service_is_ready():
+            node.get_logger().warning(f'{action}服务尚未就绪')
+            return
+
+        # 输出飞控服务的响应结果
+        def report_result(future):
+            response = future.result()
+            result = '请求已响应' if getattr(response, result_field) else '请求未通过'
+            node.get_logger().info(getattr(response, 'message', '') or f'{action} {result}')
+
+        pending[client] = client.call_async(request)
+        pending[client].add_done_callback(report_result)
+
+    node.create_subscription(State, 'mavros/state', on_state, qos_profile_sensor_data)
 
     twist_msg = TwistMsg()
 
@@ -173,62 +198,94 @@ def main():
     else:
         twist = twist_msg
 
+    next_publish = time.monotonic()
+    escape = ''
+    escape_deadline = 0.0
     try:
         print(msg)
-        print(vels(speed, turn))
-        while True:
-            key = getKey(settings)
-            if key in moveBindings.keys():
-                x = moveBindings[key][0]
-                y = moveBindings[key][1]
-                z = moveBindings[key][2]
-                th = moveBindings[key][3]
-            elif key in speedBindings.keys():
+        print(vels(speed, turn), flush=True)
+        if settings is not None:
+            tty.setraw(sys.stdin.fileno())
+
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0)
+            key = getKey()
+            if key == '\x03':
+                break
+
+            now = time.monotonic()
+            # 丢弃方向键等终端序列，避免把末尾的 A/D 当成平移键
+            if escape == '\x1b' and now >= escape_deadline:
+                escape = ''
+            if key == '\x1b':
+                escape = key
+                escape_deadline = now + 0.1
+                key = ''
+            elif key and escape:
+                if escape == '\x1b' and key in '[O':
+                    escape = key
+                elif escape == '[' and key == '[':
+                    escape = '[['
+                elif escape == '\x1b' or '@' <= key <= '~':
+                    escape = ''
+                key = ''
+
+            key = key.lower()
+            if key in moveBindings:
+                for axis, direction in enumerate(moveBindings[key]):
+                    if direction:
+                        directions[axis] = direction
+                        expires_at[axis] = now + key_timeout
+            elif key in speedBindings:
                 speed = speed * speedBindings[key][0]
                 turn = turn * speedBindings[key][1]
+                print(vels(speed, turn), flush=True)
+            elif key in control_keys:
+                if key == '2':
+                    directions[:] = [0] * 4
+                send_control(key, now)
 
-                print(vels(speed, turn))
-                if (status == 14):
-                    print(msg)
-                status = (status + 1) % 15
-            else:
-                x = 0.0
-                y = 0.0
-                z = 0.0
-                th = 0.0
-                if (key == '\x03'):
-                    break
+            if now < next_publish:
+                continue
+            next_publish = max(next_publish + publish_period, now + publish_period / 2)
+            for axis, limit in enumerate((speed, speed, speed, turn)):
+                if now >= expires_at[axis]:
+                    directions[axis] = 0
+                difference = directions[axis] * limit - velocity[axis]
+                step = steps[axis]
+                velocity[axis] += max(-step, min(step, difference))
+            x, y, z, th = velocity
 
             if stamped:
                 twist_msg.header.stamp = node.get_clock().now().to_msg()
 
-            twist.linear.x = x * speed
-            twist.linear.y = y * speed
-            twist.linear.z = z * speed
+            twist.linear.x = x
+            twist.linear.y = y
+            twist.linear.z = z
             twist.angular.x = 0.0
             twist.angular.y = 0.0
-            twist.angular.z = th * turn
+            twist.angular.z = th
             pub.publish(twist_msg)
 
-    except Exception as e:
-        print(e)
+    except KeyboardInterrupt:
+        pass
 
     finally:
-        if stamped:
-            twist_msg.header.stamp = node.get_clock().now().to_msg()
-
-        twist.linear.x = 0.0
-        twist.linear.y = 0.0
-        twist.linear.z = 0.0
-        twist.angular.x = 0.0
-        twist.angular.y = 0.0
-        twist.angular.z = 0.0
-        pub.publish(twist_msg)
-        rclpy.shutdown()
-        spinner.join()
-
         restoreTerminalSettings(settings)
+        if rclpy.ok():
+            if stamped:
+                twist_msg.header.stamp = node.get_clock().now().to_msg()
 
+            twist.linear.x = 0.0
+            twist.linear.y = 0.0
+            twist.linear.z = 0.0
+            twist.angular.x = 0.0
+            twist.angular.y = 0.0
+            twist.angular.z = 0.0
+            pub.publish(twist_msg)
+        node.destroy_node()
+        rclpy.try_shutdown()
+    return 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
