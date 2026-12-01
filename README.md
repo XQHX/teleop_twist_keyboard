@@ -15,30 +15,12 @@ ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args --remap cmd_vel:
 ## Usage
 
 ```
-This node takes keypresses from the keyboard and publishes them as Twist
-messages. It works best with a US keyboard layout.
----------------------------
-Moving around:
-   u    i    o
-   j    k    l
-   m    ,    .
-
-For Holonomic mode (strafing), hold down the shift key:
----------------------------
-   U    I    O
-   J    K    L
-   M    <    >
-
-t : up (+z)
-b : down (-z)
-
-anything else : stop
-
-q/z : increase/decrease max speeds by 10%
-w/x : increase/decrease only linear speed by 10%
-e/c : increase/decrease only angular speed by 10%
-
-CTRL-C to quit
+左手 W/S 升降，A/D 左右转向
+右手 I/K 前后，J/L 左右平移
+1 解锁，2 上锁，3 请求 OFFBOARD
+Q/Z 提高或降低线速度上限 10%，E/C 提高或降低偏航角速度上限 10%
+停止收到某轴的重复按键后，该轴自动回中
+Ctrl+C 退出
 ```
 
 ## Parameters
